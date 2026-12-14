@@ -10,6 +10,9 @@ import path from 'node:path';
 import os from 'node:os';
 import net from 'node:net';
 import { selectBrowser, findFallbackPort } from './browser-discovery.mjs';
+import { CdpCommandError, settleCdpResponse, prepareClick, finishClickObservation, summarizeClick, mouseClickSequence } from './cdp-click-diagnostics.mjs';
+import { InputValidationError, requireTarget, parseKeyRequest, dispatchKeySequence,
+  parseHoverSelector, prepareHover, observeHover, parseViewportRequest } from './cdp-standard-inputs.mjs';
 
 // --- 解析命令行 --browser 参数（本次启动用哪个浏览器）---
 function parseBrowserArg() {
@@ -25,7 +28,7 @@ const BROWSER_OVERRIDE = parseBrowserArg();
 const PORT = parseInt(process.env.CDP_PROXY_PORT || '3456');
 let ws = null;
 let cmdId = 0;
-const pending = new Map(); // id -> {resolve, timer}
+const pending = new Map(); // id -> {resolve, reject, method, timer}
 const sessions = new Map(); // targetId -> sessionId
 const managedTabs = new Map(); // targetId -> { lastAccessed: number }
 const TAB_IDLE_TIMEOUT = parseInt(process.env.CDP_TAB_IDLE_TIMEOUT || '900000'); // 15 min default
@@ -171,10 +174,9 @@ async function connect() {
         sendCDP('Fetch.failRequest', { requestId, errorReason: 'ConnectionRefused' }, sid).catch(() => {});
       }
       if (msg.id && pending.has(msg.id)) {
-        const { resolve, timer } = pending.get(msg.id);
-        clearTimeout(timer);
+        const command = pending.get(msg.id);
         pending.delete(msg.id);
-        resolve(msg);
+        settleCdpResponse(msg, command);
       }
     };
 
@@ -210,8 +212,14 @@ function sendCDP(method, params = {}, sessionId = null) {
       pending.delete(id);
       reject(new Error('CDP 命令超时: ' + method));
     }, 30000);
-    pending.set(id, { resolve, timer });
-    ws.send(JSON.stringify(msg));
+    pending.set(id, { resolve, reject, method, timer });
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch (error) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(error);
+    }
   });
 }
 
@@ -312,6 +320,15 @@ async function readBody(req) {
   return body;
 }
 
+async function readSmallBody(req) {
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 2048) throw new InputValidationError('请求体过大');
+  }
+  return body;
+}
+
 // --- HTTP API ---
 const server = http.createServer(async (req, res) => {
   const parsed = new URL(req.url, `http://localhost:${PORT}`);
@@ -343,6 +360,31 @@ const server = http.createServer(async (req, res) => {
       const resp = await sendCDP('Target.getTargets');
       const pages = resp.result.targetInfos.filter(t => t.type === 'page');
       res.end(JSON.stringify(pages, null, 2));
+    }
+
+    // GET /cookies?url=https://host/path - 该站 Cookie（只读；按域名过滤，不返回其它站）
+    else if (pathname === '/cookies') {
+      let host = '';
+      try { host = new URL(q.url || '').hostname.toLowerCase(); } catch { /* 下方统一报错 */ }
+      if (!host) throw new InputValidationError('url 无效或缺少主机名');
+      const resp = await sendCDP('Storage.getCookies');
+      const all = Array.isArray(resp.result?.cookies) ? resp.result.cookies : [];
+      const cookies = all
+        .filter(cookie => {
+          const domain = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
+          return domain !== '' && (host === domain || host.endsWith('.' + domain));
+        })
+        .map(cookie => ({
+          name: cookie.name,
+          value: cookie.value,
+          domain: cookie.domain,
+          path: cookie.path,
+          expires: cookie.expires,
+          secure: cookie.secure === true,
+          httpOnly: cookie.httpOnly === true,
+          sameSite: cookie.sameSite || null,
+        }));
+      res.end(JSON.stringify({ cookies }));
     }
 
     // GET /new?url=xxx - 创建新后台 tab
@@ -388,6 +430,68 @@ const server = http.createServer(async (req, res) => {
       await sendCDP('Runtime.evaluate', { expression: 'history.back()' }, sid);
       await waitForLoad(sid);
       res.end(JSON.stringify({ ok: true }));
+    }
+
+    // Activate the already-selected tab. This is a CDP command acknowledgement, not page verification.
+    else if (pathname === '/bringToFront') {
+      if (req.method !== 'POST') throw new InputValidationError('此端点仅支持 POST');
+      const sid = await ensureSession(requireTarget(q.target));
+      await sendCDP('Page.bringToFront', {}, sid);
+      res.end(JSON.stringify({ sent: true, target: q.target, verified: false }));
+    }
+
+    // Restricted trusted keyboard input, delivered through the existing target session.
+    else if (pathname === '/key') {
+      if (req.method !== 'POST') throw new InputValidationError('此端点仅支持 POST');
+      const target = requireTarget(q.target);
+      const request = parseKeyRequest(await readSmallBody(req));
+      const sid = await ensureSession(target);
+      await dispatchKeySequence((method, params) => sendCDP(method, params, sid), request);
+      res.end(JSON.stringify({ sent: true, key: request.key, shift: request.shift, verified: false }));
+    }
+
+    // Move only: resolve a visible CSS element and send one mouseMoved CDP event.
+    else if (pathname === '/hover') {
+      if (req.method !== 'POST') throw new InputValidationError('此端点仅支持 POST');
+      const target = requireTarget(q.target);
+      const selector = parseHoverSelector(await readSmallBody(req));
+      const sid = await ensureSession(target);
+      const prepared = await sendCDP('Runtime.evaluate', {
+        expression: `(${prepareHover.toString()})(document, window, ${JSON.stringify(selector)})`,
+        returnByValue: true,
+      }, sid);
+      const coord = prepared.result?.result?.value;
+      if (!coord || coord.error) {
+        res.statusCode = coord?.code === 'ELEMENT_OBSCURED' ? 409 : 400;
+        res.end(JSON.stringify({ sent: false, hovered: false,
+          ...coord || { error: '无法获取元素坐标', code: 'HOVER_PREPARATION_FAILED' } }));
+        return;
+      }
+      await sendCDP('Input.dispatchMouseEvent', { type: 'mouseMoved', x: coord.x, y: coord.y, button: 'none' }, sid);
+      let observation = null;
+      try {
+        const observed = await sendCDP('Runtime.evaluate', {
+          expression: `(${observeHover.toString()})(document, ${JSON.stringify(selector)}, ${coord.x}, ${coord.y})`,
+          returnByValue: true,
+        }, sid);
+        observation = observed.result?.result?.value ?? null;
+      } catch { /* A navigation can replace the observation context after movement. */ }
+      const hovered = typeof observation?.hovered === 'boolean' ? observation.hovered : null;
+      res.statusCode = hovered === true ? 200 : hovered === false ? 409 : 202;
+      res.end(JSON.stringify({ sent: true, hovered, verified: hovered === true,
+        code: observation?.code ?? (hovered === null ? 'HOVER_OBSERVATION_UNAVAILABLE' : null),
+        x: coord.x, y: coord.y, tag: coord.tag }));
+    }
+
+    // CSS viewport only; DELETE restores native device metrics for this target.
+    else if (pathname === '/viewport') {
+      if (req.method !== 'POST' && req.method !== 'DELETE') throw new InputValidationError('此端点仅支持 POST 或 DELETE');
+      const target = requireTarget(q.target);
+      const params = req.method === 'POST' ? parseViewportRequest(await readSmallBody(req)) : null;
+      const sid = await ensureSession(target);
+      await sendCDP(req.method === 'POST' ? 'Emulation.setDeviceMetricsOverride' : 'Emulation.clearDeviceMetricsOverride', params ?? {}, sid);
+      res.end(JSON.stringify({ sent: true, action: params ? 'set' : 'clear',
+        ...(params ? { width: params.width, height: params.height } : {}), verified: false }));
     }
 
     // POST /eval?target=xxx - 执行 JS
@@ -455,14 +559,8 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'POST body 需要 CSS 选择器' }));
         return;
       }
-      const selectorJson = JSON.stringify(selector);
-      const js = `(() => {
-        const el = document.querySelector(${selectorJson});
-        if (!el) return { error: '未找到元素: ' + ${selectorJson} };
-        el.scrollIntoView({ block: 'center' });
-        const rect = el.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, tag: el.tagName, text: (el.textContent || '').slice(0, 100) };
-      })()`;
+      const token = `click-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const js = `(${prepareClick.toString()})(document, window, ${JSON.stringify(selector)}, ${JSON.stringify(token)})`;
       const coordResp = await sendCDP('Runtime.evaluate', {
         expression: js,
         returnByValue: true,
@@ -470,17 +568,42 @@ const server = http.createServer(async (req, res) => {
       }, sid);
       const coord = coordResp.result?.result?.value;
       if (!coord || coord.error) {
-        res.statusCode = 400;
-        res.end(JSON.stringify(coord || coordResp.result));
+        res.statusCode = coord?.code === 'ELEMENT_OBSCURED' ? 409 : 400;
+        res.end(JSON.stringify({ clicked: false, sent: false, observed: false,
+          ...coord || { error: '无法获取元素坐标', code: 'CLICK_PREPARATION_FAILED' } }));
         return;
       }
-      await sendCDP('Input.dispatchMouseEvent', {
-        type: 'mousePressed', x: coord.x, y: coord.y, button: 'left', clickCount: 1
-      }, sid);
-      await sendCDP('Input.dispatchMouseEvent', {
-        type: 'mouseReleased', x: coord.x, y: coord.y, button: 'left', clickCount: 1
-      }, sid);
-      res.end(JSON.stringify({ clicked: true, x: coord.x, y: coord.y, tag: coord.tag, text: coord.text }));
+      const observationExpression = `(${finishClickObservation.toString()})(window, ${JSON.stringify(token)})`;
+      const [move, press, release] = mouseClickSequence(coord.x, coord.y);
+      let moved = false;
+      let pressed = false;
+      let released = false;
+      try {
+        await sendCDP('Input.dispatchMouseEvent', move, sid);
+        moved = true;
+        await sendCDP('Input.dispatchMouseEvent', press, sid);
+        pressed = true;
+        await sendCDP('Input.dispatchMouseEvent', release, sid);
+        released = true;
+      } catch (error) {
+        try { await sendCDP('Runtime.evaluate', { expression: observationExpression, returnByValue: true }, sid); } catch {}
+        res.statusCode = 502;
+        res.end(JSON.stringify({ clicked: false, sent: false, observed: false,
+          mouseMovedAccepted: moved, mousePressedAccepted: pressed, mouseReleasedAccepted: released,
+          error: error.message, method: error.method || null, code: error.code ?? null }));
+        return;
+      }
+      let observation;
+      try {
+        const observedResp = await sendCDP('Runtime.evaluate', {
+          expression: observationExpression, returnByValue: true,
+        }, sid);
+        observation = observedResp.result?.result?.value;
+      } catch {}
+      const outcome = summarizeClick(observation, pressed, released);
+      res.statusCode = outcome.status;
+      res.end(JSON.stringify({ ...outcome, status: undefined,
+        x: coord.x, y: coord.y, tag: coord.tag, text: coord.text }));
     }
 
     // POST /setFiles?target=xxx — 给 file input 设置本地文件（绕过文件对话框）
@@ -571,11 +694,16 @@ const server = http.createServer(async (req, res) => {
         endpoints: {
           '/health': 'GET - 健康检查',
           '/targets': 'GET - 列出所有页面 tab',
+          '/cookies?url=': 'GET - 该站 Cookie（只读，按域名过滤）',
           '/new?url=': 'GET - 创建新后台 tab（自动等待加载）',
           '/close?target=': 'GET - 关闭 tab',
           '/navigate?target=&url=': 'GET - 导航（自动等待加载）',
           '/back?target=': 'GET - 后退',
           '/info?target=': 'GET - 页面标题/URL/状态',
+          '/bringToFront?target=': 'POST - 将已有 tab 置前',
+          '/key?target=': 'POST JSON - Tab/Shift+Tab/Enter/Space/Escape',
+          '/hover?target=': 'POST body=CSS选择器 - 仅移动鼠标并观察 hover',
+          '/viewport?target=': 'POST JSON {width,height} 设置 CSS 视口；DELETE 清除',
           '/eval?target=': 'POST body=JS表达式 - 执行 JS',
           '/click?target=': 'POST body=CSS选择器 - 点击元素',
           '/scroll?target=&y=&direction=': 'GET - 滚动页面',
@@ -584,8 +712,9 @@ const server = http.createServer(async (req, res) => {
       }));
     }
   } catch (e) {
-    res.statusCode = 500;
-    res.end(JSON.stringify({ error: e.message }));
+    res.statusCode = e instanceof InputValidationError ? 400 : e instanceof CdpCommandError ? 502 : 500;
+    res.end(JSON.stringify({ error: e.message, ...(e instanceof CdpCommandError
+      ? { method: e.method, code: e.code, cdpMessage: e.cdpMessage } : {}) }));
   }
 });
 

@@ -51,6 +51,33 @@ curl -s "http://localhost:3456/back?target=ID"
 curl -s "http://localhost:3456/info?target=ID"
 ```
 
+### POST /bringToFront?target=ID
+将**已有** target 的标签页置前，使用当前 proxy 会话的 `Page.bringToFront`。这会改变用户看到的活动标签页，须由当前任务明确需要。返回 `sent:true` 仅表示 CDP 命令被接受；不保证页面已加载或业务操作成功。
+```bash
+curl -s -X POST "http://localhost:3456/bringToFront?target=ID"
+```
+
+### POST /key?target=ID
+向当前 target 发送受限的真实键盘事件。JSON body 的 `key` 只允许 `Tab`、`Enter`、`Space`、`Escape`；`shift:true` 只允许与 `Tab` 组合。使用 `Input.dispatchKeyEvent` 的按下/抬起序列，出错时尽力释放已按下的键。返回 `sent:true` 只说明整组命令被接受；调用方必须检查焦点、DOM、URL 或业务结果。
+```bash
+curl -s -X POST "http://localhost:3456/key?target=ID" -H "Content-Type: application/json" -d '{"key":"Tab","shift":true}'
+```
+
+### POST /hover?target=ID
+POST body 是页面中已观察到的 CSS 选择器（1–512 字符）。端点滚动至元素、验证其可见且中心未被遮挡，仅发送一次 `Input.dispatchMouseEvent` 的 `mouseMoved`，不按下或点击。返回 `sent` 表示命令被接受，`hovered` 表示随后页面 `:hover` 状态的观察结果；`hovered:null` 表示导航等导致观察不可用。即使 `hovered:true`，仍须单独检查目标 UI 或业务结果。
+```bash
+curl -s -X POST "http://localhost:3456/hover?target=ID" -d 'button.menu'
+```
+
+### POST /viewport?target=ID 与 DELETE /viewport?target=ID
+仅改变当前 target 的 CSS 视口，不改变操作系统窗口尺寸。POST JSON body 只允许整数 `width`、`height`（各 200–4096）；固定 `deviceScaleFactor:1`、`mobile:false`，使用 `Emulation.setDeviceMetricsOverride`。用 DELETE 调用 `Emulation.clearDeviceMetricsOverride` 恢复浏览器原本视口。`sent:true` 只表示命令被接受；请用页面读取或截图验证布局，并在结束后清除覆盖。
+```bash
+curl -s -X POST "http://localhost:3456/viewport?target=ID" -H "Content-Type: application/json" -d '{"width":375,"height":812}'
+curl -s -X DELETE "http://localhost:3456/viewport?target=ID"
+```
+
+这四个端点只使用现有 target 与 proxy CDP 会话；不提供任意 CDP 方法或浏览器调试端口访问。输入不合法返回 400，CDP 协议错误返回 502，并保留方法名、错误码和原始协议错误消息。
+
 ### POST /eval?target=ID
 执行 JavaScript 表达式，POST body 为 JS 代码。
 ```bash
@@ -64,10 +91,11 @@ curl -s -X POST "http://localhost:3456/click?target=ID" -d 'button.submit'
 ```
 
 ### POST /clickAt?target=ID
-CDP 浏览器级真实鼠标点击（`Input.dispatchMouseEvent`），POST body 为 CSS 选择器。先获取元素坐标，再模拟鼠标按下/释放。算真实用户手势，能触发文件对话框、绕过部分反自动化检测。
+使用 CDP `Input.dispatchMouseEvent` 移动、按下和释放鼠标，POST body 为 CSS 选择器。滚动后先检查元素中心是否在视口内且命中该元素，再发送鼠标命令，并短暂监听目标元素的页面事件。不会回退到 DOM `click()`。
 ```bash
 curl -s -X POST "http://localhost:3456/clickAt?target=ID" -d 'button.upload'
 ```
+返回的 `sent` 表示移动、按下和释放三条 CDP 命令均被接受；`observed` 表示页面捕获到目标的 `click` 事件；仅捕获到可信事件时 `clicked` 才为 `true`。遮挡、不可见、CDP 错误、未收到事件会返回明确错误或 `clicked:false`。导航导致观察上下文消失时返回 `observed:null`，不能据此判断点击失败或成功。调用方始终要再检查目标 URL、DOM 或业务结果；`clicked:true` 不保证导航或业务操作成功。
 
 ### POST /setFiles?target=ID
 给 file input 设置本地文件路径（`DOM.setFileInputFiles`），完全绕过文件对话框。POST body 为 JSON。
