@@ -4,15 +4,107 @@ license: MIT
 github: https://github.com/eze-is/web-access
 description:
   所有联网操作必须通过此 skill 处理，包括：搜索、网页抓取、登录后操作、网络交互等。
+  已部署 ego-lite Agent 专用浏览器（59 个白名单站点带登录态、Space 隔离、Snapshot 省 token），浏览器任务优先用它；CDP 直连 Edge 退为兜底。
   触发场景：用户要求搜索信息、查看网页内容、访问需要登录的网站、操作网页界面、抓取社交媒体内容（小红书、微博、推特等）、读取动态渲染页面、以及任何需要真实浏览器环境的网络任务。
   另含「网页文章 → Markdown 留档」的入口路由：需要把公众号/知乎/博客文章正文转成 Markdown、留档、正文提取、无损转写或对照原文时，先用本 skill 取 HTML，再交给 **web-down** skill 抽取与核验（见 SKILL.md「文章留档」一节与 references/article-archive.md），不要从零写抽取器。
 metadata:
   author: 一泽Eze
   version: "2.5.2"
+  ego-lite: "0.6.4.33 / ego-browser skill v2.2.1 / profile=Arc / 入口 scripts/ego-run.cjs"
   local-fork: "本机分叉；article-archive.md 为本地新增（2026-12-13），抽取与核验已下沉到 web-down skill"
 ---
 
 # web-access Skill
+
+## 浏览器优先级：ego-browser 优先（2026-12-10 起）
+
+本机已部署 **ego-lite**（Agent 专用 Chromium 浏览器），优先用它完成一切浏览器任务；CDP 直连 Edge 退为兜底。
+
+**为什么优先**：独立 Space 工作区（不抢用户标签页/焦点）、Snapshot 直出比截图省 token、多线程可并行、继承 59 个白名单站点的登录态。
+
+### ★ 唯一入口：`scripts/ego-run.cjs`
+
+**不要再手拼 `ego-browser.exe` 路径，也不要直接 `ego-browser nodejs`。** 用统一包装器：
+
+```bash
+node "C:/Users/56506/.claude/skills/web-access/scripts/ego-run.cjs" --script task.mjs
+node "C:/Users/56506/.claude/skills/web-access/scripts/ego-run.cjs" --eval "<js>"
+```
+
+它替你处理了四件容易出错的事：
+
+| 问题 | 不包装会怎样 | ego-run 怎么做 |
+|---|---|---|
+| 安装路径带版本号 | `0.6.4.33` 升级后路径失效 | 自动解析 `Application\Current` junction |
+| 进程不在时冷启动 | **CLI 拉起带可见窗口的实例**（11 进程 + 1 窗口） | 先 `--silent-launch` 静默拉起 |
+| 输出捕获 | `ego-browser.exe` 绕过管道，`spawnSync` 拿到空串 | 用 fd 级重定向 `stdio:['ignore',fd,fd]` |
+| Space 累积 | 忘了 `finish()` 会越堆越多，还常驻一个窗口 | 默认自动收尾 + `--reap` 清遗留 |
+
+**脚本里直接可用 `task` 和 `page`**，不用自己创建：
+
+```js
+// task.mjs —— 直接开始用
+await page.goto("https://github.com");
+console.log(await page.snapshot());
+console.log(await page.evaluate(() => document.title));
+await task.finish({ keep: [] });   // 可选，ego-run 默认会替你调
+```
+
+### 四种用法
+
+```bash
+# 1) 一次性任务（默认）：开临时 Space，跑完自动收尾，不留窗口
+node ego-run.cjs --script task.mjs
+
+# 2) 多步任务：同样的 --space 名会复用同一个 Space，不新开档案
+node ego-run.cjs --script step1.mjs --space "调研-某主题" --reuse
+node ego-run.cjs --script step2.mjs --space "调研-某主题" --reuse
+
+# 3) 体检
+node ego-run.cjs --check      # 静默启动 + 驱动 + 零窗口 + 进程数
+node ego-run.cjs --list       # 看现有 Space
+node ego-run.cjs --reap       # 清掉 Agent 遗留（绝不动用户自己的）
+
+# 4) 查当期 API（版本升级后必做）
+node ego-run.cjs --skill
+```
+
+### ★ `--reuse` 与窗口的关系（实测，反直觉）
+
+| 状态 | 可见窗口 |
+|---|---|
+| Space 收尾后 | **0** |
+| Space 被 `--reuse` 保留 | **1**（ego 会为带标签页的 Space 保持一个窗口） |
+
+两者是同一件事的两面：**想「复用已有窗口」就必须保留 Space，也就必然有一个窗口**。所以：
+
+- **纯后台任务** → 不加 `--reuse`，用完即收尾，屏幕上什么都不会出现
+- **需要用户看/接手**（登录、扫码、handOff）→ 加 `--reuse`，窗口留下供用户操作，下次同 `--space` 接上
+
+### ★ 绝对不要打开首次运行向导
+
+`chrome://onboarding/`（窗口类 `EgoOnBoardingWindow`，标题「欢迎使用 ego(𝘭𝘪𝘵𝘦)」）**不是安装器**，是 ego 自己的首次运行向导。它的第二屏是**数据导入页**，会把整个 Edge Profile 重新导进来——那会把我们清干净的 59 域白名单、0 密码、0 扩展**全部覆盖**。
+
+**它只在「数据目录里没有 onboarding 完成标记」时出现**（例如用了 `--user-data-dir` 指向新目录）。**绝不要为了「测试」而用新的 `--user-data-dir` 启动**。默认 profile 已带 `welcome_page_shown=true`，正常使用不会弹。
+
+**核心 API（v2.2.1）**——包装器已绑定 `task` / `page`，直接用：
+
+```js
+await page.goto("https://github.com");
+console.log(await page.snapshot());            // accessibility tree，每页 200–400 token
+await page.evaluate(() => document.title);     // 页面内 JS
+await page.click("@21");                       // @N 引用来自最近一次 snapshot
+const all = await listTaskSpaces();            // 列出现有 Space
+// 需要自己管 Space 时（多标签页等）：
+const t2 = await taskSpace("另一个");           // 新建 / taskSpace(3) 按 id 续接
+```
+
+**登录态边界**：ego-lite 的 Profile 名为 **`Arc`**，只保留 59 个白名单域（见 `docs/ego-lite.local.md`）。**白名单外的站点在 ego-browser 里是未登录状态**——这类任务直接用 CDP 走用户的 Edge，不要试图在 ego 里扫码登录。
+
+**什么时候用 CDP 而不用 ego**：
+- 目标站不在白名单（ego 里没登录，CDP 走 Edge 才有身份）
+- 需要操作用户**正在看的**那个标签页（ego 只给独立 Space）
+- ego-browser 报连接错误或启动失败
 
 ## 前置检查
 
@@ -62,8 +154,9 @@ node "${CLAUDE_SKILL_DIR}/scripts/check-deps.mjs"
 | 搜索摘要或关键词结果，发现信息来源 | **WebSearch** |
 | URL 已知，需要从页面定向提取特定信息 | **WebFetch**（拉取网页内容，由小模型根据 prompt 提取，返回处理后结果） |
 | URL 已知，需要原始 HTML 源码（meta、JSON-LD 等结构化字段） | **curl** |
+| 需要登录态（**白名单站点**）、多步交互、多任务并行 | **`ego-run.cjs --script`**（首选，见上节） |
+| 白名单外站点需要登录态，或要操作用户正在看的 tab | **浏览器 CDP** |
 | 非公开内容，或已知静态层无效的平台（小红书、微信公众号等公开内容也被反爬限制） | **浏览器 CDP**（直接，跳过静态层） |
-| 需要登录态、交互操作，或需要像人一样在浏览器内自由导航探索 | **浏览器 CDP** |
 
 浏览器 CDP 不要求 URL 已知——可从任意入口出发，通过页面内搜索、点击、跳转等方式找到目标内容。WebSearch、WebFetch、curl 均不处理登录态。
 
@@ -74,6 +167,8 @@ node "${CLAUDE_SKILL_DIR}/scripts/check-deps.mjs"
 - **看**：用 `/eval` 查询 DOM，发现页面上的链接、按钮、表单、文本内容——相当于「看看这个页面有什么」
 - **做**：用 `/click` 点击元素、`/scroll` 滚动加载、`/eval` 填表提交——像人一样在页面内自然导航
 - **读**：用 `/eval` 提取文字内容，判断图片/视频是否承载核心信息——是则提取媒体 URL 定向读取或 `/screenshot` 视觉识别
+
+> 以上是 **CDP 模式**的操作方式。如果你判断该用 ego-browser（见开头「浏览器优先级」），改用其 `snapshot()` / `click("@N")` / `evaluate()` API，不要混用两套。
 
 浏览网页时，**先了解页面结构，再决定下一步动作**。不需要提前规划所有步骤。
 
@@ -202,7 +297,10 @@ Proxy 持续运行，不建议主动停止——重启后需要在浏览器中�
 - **速度**：多子 Agent 并行，总耗时约等于单个子任务时长
 - **上下文保护**：抓取内容不进入主 Agent 上下文，主 Agent 只接收摘要，节省 token
 
-**并行 CDP 操作**：每个子 Agent 在当前用户浏览器实例中，自行创建所需的后台 tab（`/new`），自行操作，任务结束自行关闭（`/close`）。所有子 Agent 共享一个浏览器、一个 Proxy，通过不同 targetId 操作不同 tab，无竞态风险。
+**并行方式按工具分两种：**
+
+- **ego-browser（首选）**：每个子 Agent 用 `ego-run.cjs --script xxx.mjs --space "子任务名" --reuse` 拿到独立 Space，天然隔离，互不抢标签页。这是 ego 相对 CDP 的核心优势，多线程并发任务优先走这里。
+- **CDP**：每个子 Agent 自行 `/new` 后台 tab，任务结束 `/close`；共享同一浏览器与 Proxy，靠不同 targetId 隔离。
 
 **子 Agent Prompt 写法：目标导向，而非步骤指令**
 - 必须在子 Agent prompt 中写 `必须加载 web-access skill 并遵循指引` ，子 Agent 会自动加载 skill，无需在 prompt 中复制 skill 内容或指定路径。
