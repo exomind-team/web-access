@@ -5,9 +5,11 @@ github: https://github.com/eze-is/web-access
 description:
   所有联网操作必须通过此 skill 处理，包括：搜索、网页抓取、登录后操作、网络交互等。
   触发场景：用户要求搜索信息、查看网页内容、访问需要登录的网站、操作网页界面、抓取社交媒体内容（小红书、微博、推特等）、读取动态渲染页面、以及任何需要真实浏览器环境的网络任务。
+  另含「网页文章 → Markdown 留档」的入口路由：需要把公众号/知乎/博客文章正文转成 Markdown、留档、正文提取、无损转写或对照原文时，先用本 skill 取 HTML，再交给 **web-down** skill 抽取与核验（见 SKILL.md「文章留档」一节与 references/article-archive.md），不要从零写抽取器。
 metadata:
   author: 一泽Eze
   version: "2.5.2"
+  local-fork: "本机分叉；article-archive.md 为本地新增（2026-12-13），抽取与核验已下沉到 web-down skill"
 ---
 
 # web-access Skill
@@ -261,3 +263,25 @@ updated: 2026-03-19
 |------|---------|
 | `references/cdp-api.md` | 需要 CDP API 详细参考、JS 提取模式、错误处理时 |
 | `references/site-patterns/{domain}.md` | 确定目标网站后，读取对应站点经验 |
+| `references/article-archive.md` | **需要把网页文章正文转成 Markdown、留档、正文提取、无损转写、对照原文时——先读它再动手** |
+
+## 文章留档：先查索引，再交给 web-down
+
+任务形如「把这篇弄成 Markdown」「正文提取」「留档」「无损」「对照原文」时：
+
+1. **取 HTML**——按下面的抓取路由（公众号 curl、知乎走登录态 DOM）拿到原始 HTML 存本地；
+2. **转文本与核验**——交给 **`web-down`** skill，不要自己写抽取器：
+   ```bash
+   S="C:/Users/56506/.agents/skills/web-down/scripts"
+   python -I "$S/extract.py" raw.html --profile weixin --format obsidian \
+       --images-dir ./imgs --out art.md
+   python -I "$S/verify.py" self raw.html art.md --profile weixin
+   ```
+3. **落盘位置**——按 `references/article-archive.md` §4 的目标库规矩。
+
+`references/article-archive.md` 是入口索引，说明各库落盘规矩、批量抓取去哪、纯图片
+正文怎么处理、以及 11 次历史工作记录。
+
+**核心纪律**：这个能力在本机已被独立实现过 11 次，其中 8 次做完即散。调本 skill
+做这类任务时，先走 `web-down` 与索引复用既有件；确需新写时，把新件登记回
+`article-archive.md`，避免第 12 次重复。
